@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0">
+  <title>Sand & Fluid</title>
+
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box
+    }
+
+    body {
+      background: #0a0a0c;
+      overflow: hidden;
+      font-family: 'SF Mono', Consolas, monospace
+    }
+
+    canvas {
+      display: block;
+      cursor: crosshair;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      width: 100vw;
+      height: 100vh
+    }
+
+    #help {
+      position: fixed;
+      top: 6px;
+      right: 6px;
+      background: rgba(14, 14, 18, .85);
+      color: #444;
+      font-size: 9px;
+      padding: 6px 8px;
+      border-radius: 4px;
+      line-height: 1.5;
+      pointer-events: none;
+      user-select: none;
+      border: 1px solid #1e1e24
+    }
+
+    #help span {
+      color: #666
+    }
+
+    #bar {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 5px
+    }
+
+    .b {
+      background: #1a1a1f;
+      color: #777;
+      border: 1px solid #2a2a30;
+      padding: 6px 14px;
+      border-radius: 4px;
+      cursor: pointer;
+      font: 11px monospace;
+      transition: all .15s
+    }
+
+    .b:hover {
+      background: #222228;
+      color: #aaa
+    }
+
+    .b.on {
+      background: #2a2a35;
+      color: #e0e0e8;
+      border-color: #444
+    }
+
+    .b[data-m="1"].on {
+      border-color: #d4a843;
+      color: #d4a843
+    }
+
+    .b[data-m="2"].on {
+      border-color: #4a9eff;
+      color: #4a9eff
+    }
+
+    .b[data-m="3"].on {
+      border-color: #888;
+      color: #aaa
+    }
+
+    .b[data-m="0"].on {
+      border-color: #e05050;
+      color: #e05050
+    }
+  </style>
+
+</head>
+
+<body>
+  <canvas id="c"></canvas>
+  <div id="help">
+    <span>LMB</span> draw &nbsp;<span>RMB</span> erase &nbsp;<span>Scroll</span> brush<br>
+    <span>1</span> sand <span>2</span> water <span>3</span> wall <span>4</span> erase<br>
+    <span>Space</span> pause <span>C</span> clear <span>+/-</span> brush size<br>
+    <span id="stats"></span>
+  </div>
+  <div id="bar">
+    <button class="b on" data-m="1">Sand [1]</button>
+    <button class="b" data-m="2">Water [2]</button>
+    <button class="b" data-m="3">Wall [3]</button>
+    <button class="b" data-m="0">Erase [4]</button>
+  </div>
+
+
+  <script>
+    const EMPTY = 0, SAND = 1, WATER = 2, WALL = 3;
+    const S = 3;
+    const W = Math.floor(innerWidth / S), H = Math.floor(innerHeight / S), N = W * H;
+    const grid = new Uint8Array(N);
+    const vx = new Float32Array(N);
+    const vy = new Float32Array(N);
+    const clr = new Uint32Array(N);
+    const moved = new Uint8Array(N);
+    const depth = new Uint16Array(N);
+    const canvas = document.getElementById('c');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const img = ctx.createImageData(W, H);
+    const buf = new Uint32Array(img.data.buffer);
+    let material = SAND, brushR = 3, paused = false, fps = 0, fpsC = 0, fpsT = 0;
+    const mouse = { x: 0, y: 0, down: false, right: false };
+    function pack(r, g, b) { return 0xFF000000 | (b << 16) | (g << 8) | r }
+    function rng(a, b) { return a + Math.random() * (b - a) }
+    function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v }
+    function inBounds(x, y) { return x >= 0 && x < W && y >= 0 && y < H }
+    function idx(x, y) { return y * W + x }
+    function sandColor(x, y) {
+      const v = rng(0.82, 1);
+      let r = 220 * v | 0, g = 185 * v | 0, b = 70 * v | 0;
+      if (Math.random() < 0.18) { const d = rng(0.5, 0.7); r = r * d | 0; g = g * d | 0; b = b * d | 0; }
+      if (Math.random() < 0.06) { r = clamp(r + 40, 0, 255); g = clamp(g + 20, 0, 255); }
+      return pack(r, g, b);
+    }
+    function waterColor(x, y) {
+      const v = rng(0.6, 1);
+      const d = depth[idx(x, y)] || 0;
+      const df = Math.min(d / 40, 1);
+      const r = 20 + v * 30 | 0;
+      const g = 60 + v * 60 + (1 - df) * 60 | 0;
+      const b = 160 + v * 80 | 0;
+      if (Math.random() < 0.04) return pack(clamp(r + 50, 0, 255), clamp(g + 50, 0, 255), clamp(b + 30, 0, 255));
+      return pack(r, g, b);
+    }
+    function wallColor(x, y) {
+      const v = rng(0.28, 0.42);
+      let r = 255 * v | 0, g = 250 * v | 0, b = 245 * v | 0;
+      if (Math.random() < 0.12) { const d = rng(0.2, 0.35); r = 255 * d | 0; g = 250 * d | 0; b = 245 * d | 0; }
+      if (Math.random() < 0.08) { const h = rng(0.4, 0.5); r = 255 * h | 0; g = 250 * h | 0; b = 245 * h | 0; }
+      return pack(r, g, b);
+    }
+    function swap(a, b) {
+      const tg = grid[a], tc = clr[a], tx = vx[a], ty = vy[a], td = depth[a];
+      grid[a] = grid[b]; clr[a] = clr[b]; vx[a] = vx[b]; vy[a] = vy[b]; depth[a] = depth[b];
+      grid[b] = tg; clr[b] = tc; vx[b] = tx; vy[b] = ty; depth[b] = td;
+      moved[b] = 1;
+    }
+    function setCell(i, m, x, y) {
+      grid[i] = m;
+      if (m === SAND) { clr[i] = sandColor(x, y); depth[i] = 0; }
+      else if (m === WATER) { clr[i] = waterColor(x, y); vx[i] = 0; vy[i] = 0; depth[i] = 0; }
+      else if (m === WALL) { clr[i] = wallColor(x, y); depth[i] = 0; }
+      else { clr[i] = 0; vx[i] = 0; vy[i] = 0; depth[i] = 0; }
+    }
+    function computeDepth() {
+      depth.fill(0);
+      for (let y = H - 2; y >= 0; y--) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (grid[i] === WATER) {
+            const below = i + W;
+            if (grid[below] === WATER) depth[i] = depth[below] + 1;
+            else depth[i] = 1;
+          }
+        }
+      }
+    }
+    function updateSand(x, y, i) {
+      if (y >= H - 1) return;
+      const b = i + W;
+      if (grid[b] === EMPTY) { swap(i, b); return }
+      if (grid[b] === WATER) { swap(i, b); return }
+      const dir = Math.random() < 0.5 ? -1 : 1;
+      const bl = y + 1 < H && x + dir >= 0 && x + dir < W ? b + dir : -1;
+      const br = y + 1 < H && x - dir >= 0 && x - dir < W ? b - dir : -1;
+      const canL = bl >= 0 && (grid[bl] === EMPTY || grid[bl] === WATER);
+      const canR = br >= 0 && (grid[br] === EMPTY || grid[br] === WATER);
+      if (canL && canR) { swap(i, Math.random() < 0.5 ? bl : br); return }
+      if (canL) { swap(i, bl); return }
+      if (canR) { swap(i, br) }
+    }
+    function updateWater(x, y, i) {
+      let pvx = vx[i], pvy = vy[i];
+      pvy += 0.15;
+      const speed = Math.sqrt(pvx * pvx + pvy * pvy);
+      if (speed > 4) { pvx *= 4 / speed; pvy *= 4 / speed; }
+      const dx = Math.round(pvx), dy = Math.round(pvy);
+      let nx = clamp(x + dx, 0, W - 1), ny = clamp(y + dy, 0, H - 1);
+      const ni = idx(nx, ny);
+      if (ni !== i && grid[ni] === EMPTY) {
+        swap(i, ni); vx[ni] = pvx * 0.98; vy[ni] = pvy * 0.98; return;
+      }
+      if (y < H - 1) {
+        const b = i + W;
+        if (grid[b] === EMPTY) { swap(i, b); vy[b] = pvy * 0.5; vx[b] = pvx * 0.3; return; }
+        const dir = pvx > 0 ? 1 : pvx < 0 ? -1 : (Math.random() < 0.5 ? -1 : 1);
+        for (let d = 0; d < 2; d++) {
+          const sx = d === 0 ? x + dir : x - dir;
+          if (!inBounds(sx, y + 1)) continue;
+          const si = idx(sx, y + 1);
+          if (grid[si] === EMPTY) { swap(i, si); vx[si] = (sx - x) * 0.8; vy[si] = 0; return; }
+        }
+      }
+      const spread = pvx !== 0 ? Math.sign(pvx) : (Math.random() < 0.5 ? -1 : 1);
+      for (let d = 0; d < 2; d++) {
+        const sx = d === 0 ? x + spread : x - spread;
+        if (!inBounds(sx, y)) continue;
+        const si = idx(sx, y);
+        if (grid[si] === EMPTY) { swap(i, si); vx[si] = sx > x ? 0.6 : -0.6; vy[si] = 0; return; }
+      }
+      vx[i] *= 0.9; vy[i] *= 0.9;
+    }
+    function simulate() {
+      moved.fill(0);
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      for (let y = H - 1; y >= 0; y--) {
+        const sx = dir === 1 ? 0 : W - 1;
+        for (let j = 0; j < W; j++) {
+          const x = sx + j * dir;
+          const i = y * W + x;
+          if (moved[i]) continue;
+          const c = grid[i];
+          if (c === SAND) updateSand(x, y, i);
+          else if (c === WATER) updateWater(x, y, i);
+        }
+      }
+    }
+    function render() {
+      const bg = pack(10, 10, 14);
+      computeDepth();
+      for (let i = 0; i < N; i++) {
+        const c = grid[i];
+        if (c === EMPTY) { buf[i] = bg; continue; }
+        if (c === WATER) {
+          const x = i % W, y = (i / W) | 0;
+          const d = depth[i];
+          const df = Math.min(d / 40, 1);
+          const v = rng(0.88, 1);
+          const r = (20 + 30 * v) * (1 - df * 0.6) | 0;
+          const g = (70 + 50 * v + df * 10) * (1 - df * 0.3) | 0;
+          const b = 180 + 70 * v - df * 20 | 0;
+          if (Math.random() < 0.02) buf[i] = pack(clamp(r + 60, 0, 255), clamp(g + 60, 0, 255), clamp(b + 40, 0, 255));
+          else buf[i] = pack(clamp(r, 0, 255), clamp(g, 0, 255), clamp(b, 0, 255));
+        } else {
+          buf[i] = clr[i];
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+    function paint(cx, cy) {
+      const gx = Math.floor(cx / S), gy = Math.floor(cy / S);
+      for (let dy = -brushR; dy <= brushR; dy++) {
+        for (let dx = -brushR; dx <= brushR; dx++) {
+          if (dx * dx + dy * dy > brushR * brushR) continue;
+          const px = gx + dx, py = gy + dy;
+          if (!inBounds(px, py)) continue;
+          const i = idx(px, py);
+          if (mouse.right || material === EMPTY) {
+            if (grid[i] !== EMPTY) setCell(i, EMPTY, px, py);
+          } else if (material === WALL) {
+            if (grid[i] === EMPTY) setCell(i, WALL, px, py);
+          } else if (grid[i] === EMPTY) {
+            if (material === WATER && Math.random() < 0.7) setCell(i, WATER, px, py);
+            else if (material === SAND && Math.random() < 0.8) setCell(i, SAND, px, py);
+          }
+        }
+      }
+    }
+    function getPos(e) {
+      const r = canvas.getBoundingClientRect();
+      return [(e.clientX - r.left) / r.width * W * S, (e.clientY - r.top) / r.height * H * S];
+    }
+    canvas.addEventListener('mousedown', e => { e.preventDefault(); mouse.down = true; mouse.right = e.button === 2;[mouse.x, mouse.y] = getPos(e); paint(mouse.x, mouse.y) });
+    canvas.addEventListener('mousemove', e => { [mouse.x, mouse.y] = getPos(e); if (mouse.down) paint(mouse.x, mouse.y) });
+    canvas.addEventListener('mouseup', () => { mouse.down = false; mouse.right = false });
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
+    canvas.addEventListener('wheel', e => { e.preventDefault(); brushR = clamp(brushR + (e.deltaY > 0 ? -1 : 1), 1, 20) }, { passive: false });
+    window.addEventListener('keydown', e => {
+      const k = e.key;
+      if (k === '1') pickMat(1); else if (k === '2') pickMat(2);
+      else if (k === '3') pickMat(3); else if (k === '4') pickMat(0);
+      else if (k === ' ') { e.preventDefault(); paused = !paused; }
+      else if (k === 'c' || k === 'C') { grid.fill(0); vx.fill(0); vy.fill(0); clr.fill(0); depth.fill(0); }
+      else if (k === '=' || k === '+') brushR = clamp(brushR + 1, 1, 20);
+      else if (k === '-') brushR = clamp(brushR - 1, 1, 20);
+    });
+    function pickMat(m) {
+      material = m;
+      document.querySelectorAll('.b').forEach(b => b.classList.toggle('on', +b.dataset.m === m));
+    }
+    document.querySelectorAll('.b').forEach(b => b.addEventListener('click', () => pickMat(+b.dataset.m)));
+    canvas.addEventListener('touchstart', e => { e.preventDefault(); mouse.down = true; const t = e.touches[0];[mouse.x, mouse.y] = getPos(t); paint(mouse.x, mouse.y) }, { passive: false });
+    canvas.addEventListener('touchmove', e => { e.preventDefault(); const t = e.touches[0];[mouse.x, mouse.y] = getPos(t); if (mouse.down) paint(mouse.x, mouse.y) }, { passive: false });
+    canvas.addEventListener('touchend', () => { mouse.down = false });
+    function loop(t) {
+      requestAnimationFrame(loop);
+      fpsC++;
+      if (t - fpsT >= 1000) { fps = fpsC; fpsC = 0; fpsT = t; }
+      if (mouse.down) paint(mouse.x, mouse.y);
+      if (!paused) simulate();
+      render();
+      const names = ['ERASE', 'SAND', 'WATER', 'WALL'];
+      document.getElementById('stats').textContent = `${W}x${H} | ${fps}fps | Brush ${brushR} | ${names[material]}${paused ? ' | PAUSED' : ''}`;
+    }
+    requestAnimationFrame(loop);
+  </script>
+
+
+</body>
+
+</html>
